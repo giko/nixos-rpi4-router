@@ -1,12 +1,8 @@
 package conntrack
 
 import (
-	"context"
-	"fmt"
+	"net/netip"
 	"strconv"
-	"strings"
-
-	"github.com/giko/nixos-rpi4-router/modules/dashboard/backend/internal/sources/iputil"
 )
 
 // ClientConnInfo holds per-client connection data derived from conntrack.
@@ -20,94 +16,34 @@ type ClientConnInfo struct {
 	TunnelConns map[string]int
 }
 
-// ClientConnections runs `conntrack -L` and returns per-source-IP
-// connection info. Every connection is counted (including WAN/mark=0).
-// Tunnel-specific counts are keyed by hex fwmark.
-func ClientConnections(ctx context.Context, run Runner) (map[string]ClientConnInfo, error) {
-	out, err := run(ctx, "-L")
-	if err != nil {
-		return nil, fmt.Errorf("clientconns: %w", err)
-	}
-
-	result := make(map[string]ClientConnInfo)
-	for _, line := range strings.Split(out, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-
-		src := attributeSrc(line)
-		if src == "" {
-			continue
-		}
-
-		info := result[src]
-		info.TotalConns++
-
-		markStr := extractField(line, "mark")
-		if markStr != "" {
-			mark, err := strconv.ParseUint(markStr, 10, 64)
-			if err == nil && mark != 0 {
-				if info.TunnelConns == nil {
-					info.TunnelConns = make(map[string]int)
-				}
-				info.TunnelConns[fmt.Sprintf("0x%x", mark)]++
-			}
-		}
-		result[src] = info
-	}
-
-	return result, nil
+// Counts holds both dashboard summaries for a complete conntrack dump.
+// ByMark includes router and transit sessions even when they have no LAN
+// endpoint and are therefore absent from the client detail view.
+type Counts struct {
+	Clients map[string]ClientConnInfo
+	ByMark  map[uint32]int
 }
 
-// attributeSrc picks the LAN endpoint of a conntrack line. `conntrack -L`
-// prints the original tuple (src/dst) followed by the reply tuple
-// (src/dst). For outbound traffic the original src is the LAN host.
-// For inbound DNAT (port-forward) sessions, the original src is the
-// remote peer's public IP and the reply src is the LAN host that
-// actually holds the connection — so attributing to the original src
-// leaves the LAN host with conn_count=0.
-//
-// Rule: if the original src is public and the reply src is RFC1918, use
-// the reply src. Otherwise use the original src (the common case).
-func attributeSrc(line string) string {
-	origSrc, replySrc := extractOrigAndReplySrc(line)
-	if origSrc == "" {
-		return ""
-	}
-	if !iputil.IsRFC1918(origSrc) && replySrc != "" && iputil.IsRFC1918(replySrc) {
-		return replySrc
-	}
-	return origSrc
-}
+func (c Counts) record(origSrc, replySrc netip.Addr, mark uint32) {
+	c.ByMark[mark]++
 
-// extractOrigAndReplySrc returns the first (original) and second (reply)
-// src=VALUE fields on a conntrack line. Either may be empty.
-func extractOrigAndReplySrc(line string) (string, string) {
-	var first, second string
-	const prefix = "src="
-	for _, field := range strings.Fields(line) {
-		if !strings.HasPrefix(field, prefix) {
-			continue
-		}
-		v := field[len(prefix):]
-		if first == "" {
-			first = v
-			continue
-		}
-		second = v
-		break
+	// Retain the client list's RFC1918 attribution rule, independent of
+	// the stricter LAN prefix and DNAT checks for the detail view.
+	if !origSrc.Is4() {
+		return
 	}
-	return first, second
-}
-
-// extractField finds the first occurrence of "key=value" in a whitespace-
-// separated line and returns the value. Returns "" if the key is not found.
-func extractField(line, key string) string {
-	prefix := key + "="
-	for _, field := range strings.Fields(line) {
-		if strings.HasPrefix(field, prefix) {
-			return field[len(prefix):]
-		}
+	src := origSrc
+	if !src.IsPrivate() && replySrc.IsPrivate() {
+		src = replySrc
 	}
-	return ""
+	ip := src.String()
+	info := c.Clients[ip]
+	info.TotalConns++
+	if mark != 0 {
+		if info.TunnelConns == nil {
+			info.TunnelConns = make(map[string]int)
+		}
+		info.TunnelConns["0x"+strconv.FormatUint(uint64(mark), 16)]++
+	}
+	c.Clients[ip] = info
 }

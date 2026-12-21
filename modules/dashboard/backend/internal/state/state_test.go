@@ -311,22 +311,14 @@ func TestSnapshotSystemTiersIndependentTimestamps(t *testing.T) {
 	}
 }
 
-func TestSetPoolsHotPreservesFlowCounts(t *testing.T) {
+func TestSetPoolsPreservesFlowCounts(t *testing.T) {
 	s := New()
 
-	// Seed state with flow counts already in place (as if cold tier wrote).
-	s.SetPools([]model.Pool{
-		{
-			Name: "vpn_pool",
-			Members: []model.PoolMember{
-				{Tunnel: "wg_sw", Fwmark: "0x20000", Healthy: true, FlowCount: 42},
-				{Tunnel: "wg_us", Fwmark: "0x30000", Healthy: true, FlowCount: 7},
-			},
-		},
-	})
+	// The first conntrack dump can arrive before the first health poll.
+	s.SetConnectionCounts(conntrack.Counts{ByMark: map[uint32]int{0x20000: 42, 0x30000: 7}})
 
 	// Hot tier re-derives topology; FlowCount zero in the incoming slice.
-	s.SetPoolsHot([]model.Pool{
+	s.SetPools([]model.Pool{
 		{
 			Name: "vpn_pool",
 			Members: []model.PoolMember{
@@ -352,7 +344,7 @@ func TestSetPoolsHotPreservesFlowCounts(t *testing.T) {
 	}
 }
 
-func TestSetPoolFlowsOnlyUpdatesCounts(t *testing.T) {
+func TestConnectionCountsOnlyUpdateFlowCounts(t *testing.T) {
 	s := New()
 
 	s.SetPools([]model.Pool{
@@ -367,11 +359,15 @@ func TestSetPoolFlowsOnlyUpdatesCounts(t *testing.T) {
 		},
 	})
 
-	s.SetPoolFlows(map[string]map[string]int{
-		"vpn_pool": {"wg_sw": 99, "wg_us": 100},
-	})
+	_, healthUpdated := s.SnapshotPools()
+	counts := map[uint32]int{0x20000: 99, 0x30000: 100}
+	s.SetConnectionCounts(conntrack.Counts{ByMark: counts})
+	counts[0x20000] = 0
 
-	pools, _ := s.SnapshotPools()
+	pools, updated := s.SnapshotPools()
+	if !updated.Equal(healthUpdated) {
+		t.Error("conntrack refresh changed pool health timestamp")
+	}
 	if len(pools) != 1 {
 		t.Fatalf("len = %d, want 1", len(pools))
 	}
@@ -395,28 +391,25 @@ func TestSetPoolFlowsOnlyUpdatesCounts(t *testing.T) {
 	}
 }
 
-func TestSetPoolFlowsIgnoresUnknownPools(t *testing.T) {
+func TestConnectionCountsUseNumericMarkAcrossPools(t *testing.T) {
 	s := New()
 	s.SetPools([]model.Pool{
-		{Name: "vpn_pool", Members: []model.PoolMember{{Tunnel: "wg_sw", FlowCount: 3}}},
+		{Name: "first", Members: []model.PoolMember{{Tunnel: "wg_sw", Fwmark: "0x20000"}}},
+		{Name: "second", Members: []model.PoolMember{{Tunnel: "wg_sw", Fwmark: "131072"}, {Tunnel: "unknown"}}},
 	})
-
-	// Unknown pool — ignored without panicking.
-	s.SetPoolFlows(map[string]map[string]int{
-		"ghost": {"wg_sw": 999},
-	})
+	s.SetConnectionCounts(conntrack.Counts{ByMark: map[uint32]int{0: 10, 0x20000: 3, 0x30000: 5}})
 
 	pools, _ := s.SnapshotPools()
-	if pools[0].Members[0].FlowCount != 3 {
-		t.Errorf("FlowCount mutated by unknown pool update: %d", pools[0].Members[0].FlowCount)
+	if pools[0].Members[0].FlowCount != 3 || pools[1].Members[0].FlowCount != 3 || pools[1].Members[1].FlowCount != 0 {
+		t.Errorf("counts should match only configured marks: %+v", pools)
 	}
 }
 
 func TestClientConnsRoundTrip(t *testing.T) {
 	s := New()
-	s.SetClientConns(map[string]conntrack.ClientConnInfo{
+	s.SetConnectionCounts(conntrack.Counts{Clients: map[string]conntrack.ClientConnInfo{
 		"192.168.1.10": {TotalConns: 5, TunnelConns: map[string]int{"0x20000": 3}},
-	})
+	}})
 
 	got, ts := s.SnapshotClientConns()
 	if got["192.168.1.10"].TotalConns != 5 {
@@ -578,9 +571,9 @@ func TestConcurrentReadersAndWriter(t *testing.T) {
 					s.SetAdguard(model.AdguardStats{
 						Queries24h: j,
 					})
-					s.SetClientConns(map[string]conntrack.ClientConnInfo{
+					s.SetConnectionCounts(conntrack.Counts{Clients: map[string]conntrack.ClientConnInfo{
 						"192.168.1.10": {TotalConns: 5, TunnelConns: map[string]int{"0x20000": 3}},
-					})
+					}})
 				} else {
 					// Readers (odd IDs).
 					s.SnapshotTraffic()

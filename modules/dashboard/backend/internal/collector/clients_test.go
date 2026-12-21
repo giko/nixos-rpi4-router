@@ -44,9 +44,9 @@ func TestClientsCollectorMergesSources(t *testing.T) {
 	st := state.New()
 
 	// Seed client connection info: desktop has connections through wg_sw.
-	st.SetClientConns(map[string]conntrack.ClientConnInfo{
+	st.SetConnectionCounts(conntrack.Counts{Clients: map[string]conntrack.ClientConnInfo{
 		"192.168.1.10": {TotalConns: 5, TunnelConns: map[string]int{"0x20000": 3}},
-	})
+	}})
 
 	// Fake neighbour table: 3 IPs, one overlaps with static (should be skipped).
 	fakeNeigh := func(_ context.Context) (map[string]ipneigh.Entry, error) {
@@ -239,12 +239,12 @@ func TestClientsCollectorWANBeatsLeftoverTunnelFlow(t *testing.T) {
 	}
 
 	st := state.New()
-	st.SetClientConns(map[string]conntrack.ClientConnInfo{
+	st.SetConnectionCounts(conntrack.Counts{Clients: map[string]conntrack.ClientConnInfo{
 		"192.168.1.50": {
 			TotalConns:  21,
 			TunnelConns: map[string]int{"0x20000": 1},
 		},
-	})
+	}})
 
 	c := NewClients(ClientsOpts{
 		Topology:   topo,
@@ -287,12 +287,12 @@ func TestClientsCollectorTunnelBeatsWAN(t *testing.T) {
 	}
 
 	st := state.New()
-	st.SetClientConns(map[string]conntrack.ClientConnInfo{
+	st.SetConnectionCounts(conntrack.Counts{Clients: map[string]conntrack.ClientConnInfo{
 		"192.168.1.50": {
 			TotalConns:  10,
 			TunnelConns: map[string]int{"0x20000": 8}, // WAN leftover = 2
 		},
-	})
+	}})
 
 	c := NewClients(ClientsOpts{
 		Topology:   topo,
@@ -420,9 +420,9 @@ func TestClientsCollectorBlocklistOnly(t *testing.T) {
 
 	st := state.New()
 	// Conntrack-only client with no MAC anywhere -> synthesized, "n/a".
-	st.SetClientConns(map[string]conntrack.ClientConnInfo{
+	st.SetConnectionCounts(conntrack.Counts{Clients: map[string]conntrack.ClientConnInfo{
 		"192.168.1.77": {TotalConns: 2},
-	})
+	}})
 
 	c := NewClients(ClientsOpts{
 		Topology:   topo,

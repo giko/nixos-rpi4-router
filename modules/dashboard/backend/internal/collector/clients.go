@@ -183,7 +183,7 @@ func (c *Clients) Run(ctx context.Context) error {
 	for i := range clients {
 		cl := &clients[i]
 
-		// Connection count + per-tunnel breakdown from conntrack cold tier.
+		// Connection count + per-tunnel breakdown from the shared conntrack dump.
 		if info, ok := connInfo[cl.IP]; ok {
 			cl.ConnCount = info.TotalConns
 			if len(info.TunnelConns) > 0 {

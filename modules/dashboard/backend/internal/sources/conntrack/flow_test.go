@@ -44,15 +44,16 @@ func TestEnumerateOutboundBasic(t *testing.T) {
 	}
 	defer f.Close()
 
-	flows, err := EnumerateFlows(f, EnumerateOpts{
+	snapshot, err := ReadSnapshot(f, EnumerateOpts{
 		RouteTags: map[uint32]string{0x20000: "wg_sw"},
 		LANPrefixes: []netip.Prefix{
 			netip.MustParsePrefix("192.168.1.0/24"),
 		},
 	})
 	if err != nil {
-		t.Fatalf("EnumerateFlows: %v", err)
+		t.Fatalf("ReadSnapshot: %v", err)
 	}
+	flows := snapshot.Flows
 	if len(flows) != 2 {
 		t.Fatalf("expected 2 flows, got %d", len(flows))
 	}
@@ -98,14 +99,15 @@ func TestEnumerateOutboundICMP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	flows, err := EnumerateFlows(f, EnumerateOpts{
+	snapshot, err := ReadSnapshot(f, EnumerateOpts{
 		LANPrefixes: []netip.Prefix{
 			netip.MustParsePrefix("192.168.1.0/24"),
 		},
 	})
 	if err != nil {
-		t.Fatalf("EnumerateFlows: %v", err)
+		t.Fatalf("ReadSnapshot: %v", err)
 	}
+	flows := snapshot.Flows
 	if len(flows) != 1 {
 		t.Fatalf("expected 1 flow, got %d", len(flows))
 	}
@@ -137,15 +139,16 @@ func TestEnumerateInboundDNAT(t *testing.T) {
 	}
 	defer f.Close()
 
-	flows, err := EnumerateFlows(f, EnumerateOpts{
+	snapshot, err := ReadSnapshot(f, EnumerateOpts{
 		RouteTags: map[uint32]string{0x10000: "WAN"},
 		LANPrefixes: []netip.Prefix{
 			netip.MustParsePrefix("192.168.1.0/24"),
 		},
 	})
 	if err != nil {
-		t.Fatalf("EnumerateFlows: %v", err)
+		t.Fatalf("ReadSnapshot: %v", err)
 	}
+	flows := snapshot.Flows
 	if len(flows) != 1 {
 		t.Fatalf("expected 1 flow, got %d", len(flows))
 	}
@@ -199,12 +202,13 @@ func TestEnumerateInboundDNATDefaultsToWAN(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	flows, err := EnumerateFlows(f, EnumerateOpts{
+	snapshot, err := ReadSnapshot(f, EnumerateOpts{
 		LANPrefixes: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")},
 	})
 	if err != nil {
-		t.Fatalf("EnumerateFlows: %v", err)
+		t.Fatalf("ReadSnapshot: %v", err)
 	}
+	flows := snapshot.Flows
 	if len(flows) != 1 {
 		t.Fatalf("want 1 flow, got %d", len(flows))
 	}
@@ -230,7 +234,7 @@ func TestEnumerateDoubleNATRouterSessionIsNotDNAT(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	flows, err := EnumerateFlows(f, EnumerateOpts{
+	snapshot, err := ReadSnapshot(f, EnumerateOpts{
 		RouteTags: map[uint32]string{0x10000: "WAN"},
 		LANPrefixes: []netip.Prefix{
 			netip.MustParsePrefix("192.168.1.0/24"),
@@ -238,8 +242,9 @@ func TestEnumerateDoubleNATRouterSessionIsNotDNAT(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("EnumerateFlows: %v", err)
+		t.Fatalf("ReadSnapshot: %v", err)
 	}
+	flows := snapshot.Flows
 	if len(flows) != 0 {
 		t.Fatalf("router-terminated session should be skipped (not a LAN host), got %d flows", len(flows))
 	}
@@ -260,14 +265,15 @@ func TestEnumerateRoutedInboundIsNotDNAT(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	flows, err := EnumerateFlows(f, EnumerateOpts{
+	snapshot, err := ReadSnapshot(f, EnumerateOpts{
 		LANPrefixes: []netip.Prefix{
 			netip.MustParsePrefix("192.168.1.0/24"),
 		},
 	})
 	if err != nil {
-		t.Fatalf("EnumerateFlows: %v", err)
+		t.Fatalf("ReadSnapshot: %v", err)
 	}
+	flows := snapshot.Flows
 	if len(flows) != 0 {
 		t.Fatalf("routed LAN flow should be skipped (not DNAT), got %d flows", len(flows))
 	}
@@ -286,15 +292,16 @@ func TestEnumerateOffloadedFlowKeepsBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	flows, err := EnumerateFlows(f, EnumerateOpts{
+	snapshot, err := ReadSnapshot(f, EnumerateOpts{
 		RouteTags: map[uint32]string{0x20000: "wg_sw"},
 		LANPrefixes: []netip.Prefix{
 			netip.MustParsePrefix("192.168.1.0/24"),
 		},
 	})
 	if err != nil {
-		t.Fatalf("EnumerateFlows: %v", err)
+		t.Fatalf("ReadSnapshot: %v", err)
 	}
+	flows := snapshot.Flows
 	if len(flows) != 1 {
 		t.Fatalf("want 1 flow, got %d", len(flows))
 	}
@@ -322,14 +329,15 @@ func TestEnumerateICMPIdentifiersDistinguishFlows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	flows, err := EnumerateFlows(f, EnumerateOpts{
+	snapshot, err := ReadSnapshot(f, EnumerateOpts{
 		LANPrefixes: []netip.Prefix{
 			netip.MustParsePrefix("192.168.1.0/24"),
 		},
 	})
 	if err != nil {
-		t.Fatalf("EnumerateFlows: %v", err)
+		t.Fatalf("ReadSnapshot: %v", err)
 	}
+	flows := snapshot.Flows
 	if len(flows) != 2 {
 		t.Fatalf("want 2 flows, got %d", len(flows))
 	}

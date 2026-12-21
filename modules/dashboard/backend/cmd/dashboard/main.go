@@ -104,6 +104,26 @@ func buildRouteTags(topo *topology.Topology) map[uint32]string {
 	return tags
 }
 
+func collectConnections(runtime *collector.ClientDetailRuntime, leasesPath string, now time.Time) {
+	leases, err := dnsmasq.ReadLeases(leasesPath)
+	if err != nil {
+		// Leave the previous lease set intact. An unreadable file is not
+		// evidence that every dynamic lease has expired.
+		slog.Warn("client-detail: read leases", "err", err)
+	} else {
+		ips := make([]netip.Addr, 0, len(leases))
+		for _, l := range leases {
+			if a, err := netip.ParseAddr(l.IP); err == nil {
+				ips = append(ips, a)
+			}
+		}
+		runtime.OnLeaseScan(ips, now)
+	}
+	if err := runtime.Tick(now); err != nil {
+		slog.Warn("client-detail: conntrack tick", "err", err)
+	}
+}
+
 func main() {
 	cfg, err := config.FromFlags(os.Args[1:])
 	if err != nil {
@@ -170,6 +190,7 @@ func main() {
 		LANPrefixes:     lanPrefixes,
 		RouteTags:       buildRouteTags(topo),
 		ConntrackReader: collector.DefaultConntrackReader(),
+		OnCounts:        st.SetConnectionCounts,
 		AdguardIngest:   adguardClient,
 	})
 
@@ -212,8 +233,6 @@ func main() {
 			PoolHealthPath: "/run/wg-pool-health/state.json",
 			State:          st,
 		}),
-		collector.NewClientConns(collector.ClientConnsOpts{State: st}),
-		collector.NewPoolFlows(collector.PoolFlowsOpts{Topology: topo, State: st}),
 		collector.NewClients(collector.ClientsOpts{
 			Topology:   topo,
 			LeasesPath: "/var/lib/dnsmasq/dnsmasq.leases",
@@ -248,32 +267,29 @@ func main() {
 	runner := collector.NewRunner(logger, collectors)
 	runner.Start(ctx)
 
-	// Client-detail runtime: 10s hot tick drives lease scan, conntrack
-	// Tick, and DNS ingest; 1-minute tick reaps tombstoned clients.
+	// One eager dump replaces the old startup queries. Keep conntrack
+	// independent of DNS latency and failed DHCP lease reads.
 	go func() {
 		t := time.NewTicker(10 * time.Second)
 		defer t.Stop()
-		leasesPath := "/var/lib/dnsmasq/dnsmasq.leases"
+		for now := time.Now(); ; {
+			collectConnections(runtime, "/var/lib/dnsmasq/dnsmasq.leases", now)
+			select {
+			case <-ctx.Done():
+				return
+			case now = <-t.C:
+			}
+		}
+	}()
+
+	go func() {
+		t := time.NewTicker(10 * time.Second)
+		defer t.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				leases, err := dnsmasq.ReadLeases(leasesPath)
-				if err != nil {
-					slog.Warn("client-detail: read leases", "err", err)
-					continue
-				}
-				ips := make([]netip.Addr, 0, len(leases))
-				for _, l := range leases {
-					if a, perr := netip.ParseAddr(l.IP); perr == nil {
-						ips = append(ips, a)
-					}
-				}
-				runtime.OnLeaseScan(ips, now)
-				if err := runtime.Tick(now); err != nil {
-					slog.Warn("client-detail: conntrack tick", "err", err)
-				}
 				if err := runtime.IngestTick(ctx, now); err != nil {
 					slog.Warn("client-detail: dns ingest", "err", err)
 				}

@@ -33,6 +33,10 @@ type ClientDetailOpts struct {
 	// (used in unit tests that drive Tick directly).
 	ConntrackReader func() (io.ReadCloser, error)
 
+	// OnCounts receives the client and tunnel summaries together after
+	// each successful dump, including empty ones.
+	OnCounts func(conntrack.Counts)
+
 	// AdguardIngest is the AdGuard client surface used by DnsIngest.
 	// nil disables DNS ingestion.
 	AdguardIngest AdguardClient
@@ -155,18 +159,21 @@ func (rt *ClientDetailRuntime) Tick(now time.Time) error {
 	}
 	defer r.Close()
 
-	flows, err := conntrack.EnumerateFlows(r, conntrack.EnumerateOpts{
+	snapshot, err := conntrack.ReadSnapshot(r, conntrack.EnumerateOpts{
 		RouteTags:   rt.opts.RouteTags,
 		LANPrefixes: rt.opts.LANPrefixes,
 	})
 	if err != nil {
 		return err
 	}
+	flows := snapshot.Flows
 	rt.flows.Store(flows)
+	if rt.opts.OnCounts != nil {
+		rt.opts.OnCounts(snapshot.Counts)
+	}
 
 	rt.Traffic.Apply(now, flows)
 	rt.FlowCount.Apply(now, flows)
-	rt.DnsRate.Tick(now)
 
 	// Bytes attribution for top-destinations: route each flow's
 	// client-side outbound bytes (the cumulative reverse-direction count
@@ -200,6 +207,9 @@ func (rt *ClientDetailRuntime) IngestTick(ctx context.Context, now time.Time) er
 	if rt.DnsIngest == nil {
 		return nil
 	}
+	// Close the previous window here so an independent conntrack tick
+	// cannot split one query-log batch between two samples.
+	rt.DnsRate.Tick(now)
 	return rt.DnsIngest.Tick(ctx, now)
 }
 

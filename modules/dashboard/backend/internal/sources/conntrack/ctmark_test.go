@@ -1,8 +1,9 @@
 package conntrack
 
 import (
-	"context"
 	"fmt"
+	"maps"
+	"strings"
 	"testing"
 )
 
@@ -12,14 +13,14 @@ ipv4     2 tcp      6 60 src=192.168.1.11 dst=8.8.8.8 sport=5 dport=443 mark=196
 ipv4     2 udp      17 30 src=192.168.1.12 dst=1.0.0.1 sport=5 dport=53 mark=0`
 
 func TestClientConnections(t *testing.T) {
-	fakeRun := func(_ context.Context, _ ...string) (string, error) {
-		return ctmarkFixture, nil
-	}
-
-	m, err := ClientConnections(context.Background(), fakeRun)
+	snapshot, err := ReadSnapshot(strings.NewReader(ctmarkFixture), EnumerateOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if want := map[uint32]int{0: 1, 0x20000: 1, 0x30000: 2}; !maps.Equal(snapshot.Counts.ByMark, want) {
+		t.Errorf("counts by mark = %v, want %v", snapshot.Counts.ByMark, want)
+	}
+	m := snapshot.Counts.Clients
 
 	// .10 has 2 connections: one on 0x20000, one on 0x30000
 	info10 := m["192.168.1.10"]
@@ -49,29 +50,6 @@ func TestClientConnections(t *testing.T) {
 	}
 }
 
-func TestClientConnectionsEmpty(t *testing.T) {
-	fakeRun := func(_ context.Context, _ ...string) (string, error) {
-		return "", nil
-	}
-	m, err := ClientConnections(context.Background(), fakeRun)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(m) != 0 {
-		t.Errorf("expected empty, got %d", len(m))
-	}
-}
-
-func TestClientConnectionsRunnerError(t *testing.T) {
-	fakeRun := func(_ context.Context, _ ...string) (string, error) {
-		return "", fmt.Errorf("permission denied")
-	}
-	_, err := ClientConnections(context.Background(), fakeRun)
-	if err == nil {
-		t.Fatal("expected error")
-	}
-}
-
 func TestClientConnectionsAttributesInboundDNATToLANHost(t *testing.T) {
 	// conntrack -L prints the original tuple src/dst followed by the
 	// reply tuple src/dst. For inbound DNAT (port forward), the
@@ -87,13 +65,11 @@ func TestClientConnectionsAttributesInboundDNATToLANHost(t *testing.T) {
 		"ipv4     2 tcp      6 60 src=192.168.1.10 dst=1.1.1.1 sport=5 dport=443 " +
 		"src=1.1.1.1 dst=198.51.100.2 sport=443 dport=5 mark=131072\n"
 
-	fakeRun := func(_ context.Context, _ ...string) (string, error) {
-		return fixture, nil
-	}
-	m, err := ClientConnections(context.Background(), fakeRun)
+	snapshot, err := ReadSnapshot(strings.NewReader(fixture), EnumerateOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	m := snapshot.Counts.Clients
 	// DNAT session: LAN host (reply src) must own the count.
 	if m["192.168.1.200"].TotalConns != 1 {
 		t.Errorf(".200 (DNAT) total = %d, want 1; map = %+v", m["192.168.1.200"].TotalConns, m)
@@ -111,20 +87,29 @@ func TestClientConnectionsAttributesInboundDNATToLANHost(t *testing.T) {
 	}
 }
 
-func TestExtractField(t *testing.T) {
-	line := "ipv4     2 tcp      6 60 src=192.168.1.10 dst=1.1.1.1 sport=5 dport=443 mark=131072"
-	tests := []struct {
-		key  string
-		want string
-	}{
-		{"src", "192.168.1.10"},
-		{"dst", "1.1.1.1"},
-		{"mark", "131072"},
-		{"missing", ""},
+func TestCountsAtHighConnectionVolume(t *testing.T) {
+	// Spread 32,768 distinct tuples across four marks. Each mark should
+	// have exactly one quarter of the dump, including offloaded flows.
+	const perMark = 8192
+	var dump strings.Builder
+	for port := 1; port <= perMark; port++ {
+		for n := 2; n <= 5; n++ {
+			fmt.Fprintf(&dump, "ipv4 2 udp 17 30 src=192.168.1.42 dst=203.0.113.%d sport=%d dport=443 [OFFLOAD] mark=%d\n", n, port, n<<16)
+		}
 	}
-	for _, tc := range tests {
-		if got := extractField(line, tc.key); got != tc.want {
-			t.Errorf("extractField(%q) = %q, want %q", tc.key, got, tc.want)
+	snapshot, err := ReadSnapshot(strings.NewReader(dump.String()), EnumerateOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := snapshot.Counts.Clients["192.168.1.42"]
+	if client.TotalConns != 4*perMark || len(snapshot.Flows) != 4*perMark {
+		t.Fatalf("totals: client=%d detail=%d", client.TotalConns, len(snapshot.Flows))
+	}
+	for _, mark := range []uint32{0x20000, 0x30000, 0x40000, 0x50000} {
+		total := snapshot.Counts.ByMark[mark]
+		own := client.TunnelConns[fmt.Sprintf("0x%x", mark)]
+		if total != perMark || own != perMark {
+			t.Errorf("mark %#x: total=%d client=%d, want %d each", mark, total, own, perMark)
 		}
 	}
 }

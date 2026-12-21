@@ -42,7 +42,7 @@ type FlowKey struct {
 	Identifier  uint32 // ICMP echo id (proto 1/58). Zero for TCP/UDP/SCTP etc.
 }
 
-// FlowBytes is a per-flow snapshot emitted by EnumerateFlows each tick.
+// FlowBytes is a per-flow snapshot emitted by ReadSnapshot each tick.
 type FlowBytes struct {
 	Key           FlowKey
 	ClientIP      netip.Addr // DNAT-aware: original src, or reply src on inbound DNAT
@@ -96,31 +96,36 @@ func isLAN(ip netip.Addr, prefixes []netip.Prefix) bool {
 	return false
 }
 
-// EnumerateFlows parses /proc/net/nf_conntrack format (one line per flow)
-// and returns per-flow records. Caller supplies a reader so tests can
-// inject fixtures. Returns flows whose original source, or reply source
-// (for inbound DNAT), falls within opts.LANPrefixes. When LANPrefixes is
-// empty the check falls back to netip.Addr.IsPrivate() — see EnumerateOpts
-// for the reasoning behind requiring explicit prefixes in production.
-func EnumerateFlows(r io.Reader, opts EnumerateOpts) ([]FlowBytes, error) {
-	var out []FlowBytes
+// Snapshot is built in one pass over conntrack -L -o extended. Flows is
+// limited to LAN details. Counts also accounts for rows outside the LAN.
+type Snapshot struct {
+	Flows  []FlowBytes
+	Counts Counts
+}
+
+// ReadSnapshot discards partial results on failure so callers can keep
+// the last successful snapshot. A successful empty dump clears it.
+func ReadSnapshot(r io.Reader, opts EnumerateOpts) (Snapshot, error) {
+	out := Snapshot{Counts: Counts{
+		Clients: make(map[string]ClientConnInfo),
+		ByMark:  make(map[uint32]int),
+	}}
 	scan := bufio.NewScanner(r)
 	scan.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scan.Scan() {
-		line := scan.Text()
-		if line == "" {
-			continue
-		}
-		fb, ok, err := parseLine(line, opts)
+	for row := 1; scan.Scan(); row++ {
+		fb, ok, err := parseLine(scan.Text(), opts, out.Counts)
 		if err != nil {
-			return nil, fmt.Errorf("parse %q: %w", line, err)
+			// Avoid putting addresses or the full tuple in the service log.
+			return Snapshot{}, fmt.Errorf("conntrack row %d: invalid address", row)
 		}
-		if !ok {
-			continue
+		if ok {
+			out.Flows = append(out.Flows, fb)
 		}
-		out = append(out, fb)
 	}
-	return out, scan.Err()
+	if err := scan.Err(); err != nil {
+		return Snapshot{}, err
+	}
+	return out, nil
 }
 
 // parseLine parses one /proc/net/nf_conntrack line. Returns ok=false for
@@ -133,7 +138,7 @@ func EnumerateFlows(r io.Reader, opts EnumerateOpts) ([]FlowBytes, error) {
 // uniformly we count src= and dst= occurrences: the first src= is the
 // original source, the second src= (when present) is the reply source,
 // and likewise for dst=.
-func parseLine(line string, opts EnumerateOpts) (FlowBytes, bool, error) {
+func parseLine(line string, opts EnumerateOpts, counts Counts) (FlowBytes, bool, error) {
 	fields := strings.Fields(line)
 	if len(fields) < 5 {
 		return FlowBytes{}, false, nil
@@ -151,6 +156,7 @@ func parseLine(line string, opts EnumerateOpts) (FlowBytes, bool, error) {
 	}
 
 	var fb FlowBytes
+	var mark uint32
 	fb.Key.Proto = uint8(protoNum)
 	fb.State = state
 
@@ -174,13 +180,13 @@ func parseLine(line string, opts EnumerateOpts) (FlowBytes, bool, error) {
 		idCount    int
 	)
 	for _, f := range fields {
-		kv := strings.SplitN(f, "=", 2)
-		if len(kv) != 2 {
+		key, value, ok := strings.Cut(f, "=")
+		if !ok {
 			continue
 		}
-		switch kv[0] {
+		switch key {
 		case "src":
-			ip, err := netip.ParseAddr(kv[1])
+			ip, err := netip.ParseAddr(value)
 			if err != nil {
 				return FlowBytes{}, false, err
 			}
@@ -191,7 +197,7 @@ func parseLine(line string, opts EnumerateOpts) (FlowBytes, bool, error) {
 			}
 			srcCount++
 		case "dst":
-			ip, err := netip.ParseAddr(kv[1])
+			ip, err := netip.ParseAddr(value)
 			if err != nil {
 				return FlowBytes{}, false, err
 			}
@@ -202,7 +208,7 @@ func parseLine(line string, opts EnumerateOpts) (FlowBytes, bool, error) {
 			}
 			dstCount++
 		case "sport":
-			p, _ := strconv.Atoi(kv[1])
+			p, _ := strconv.Atoi(value)
 			if sportCount == 0 {
 				fb.Key.OrigSrcPort = uint16(p)
 			} else if sportCount == 1 {
@@ -210,7 +216,7 @@ func parseLine(line string, opts EnumerateOpts) (FlowBytes, bool, error) {
 			}
 			sportCount++
 		case "dport":
-			p, _ := strconv.Atoi(kv[1])
+			p, _ := strconv.Atoi(value)
 			if dportCount == 0 {
 				fb.Key.OrigDstPort = uint16(p)
 			} else if dportCount == 1 {
@@ -218,7 +224,7 @@ func parseLine(line string, opts EnumerateOpts) (FlowBytes, bool, error) {
 			}
 			dportCount++
 		case "bytes":
-			n, _ := strconv.ParseUint(kv[1], 10, 64)
+			n, _ := strconv.ParseUint(value, 10, 64)
 			if bytesCount == 0 {
 				fb.OrigBytes = n
 			} else if bytesCount == 1 {
@@ -227,17 +233,21 @@ func parseLine(line string, opts EnumerateOpts) (FlowBytes, bool, error) {
 			bytesCount++
 		case "id":
 			if idCount == 0 {
-				n, _ := strconv.ParseUint(kv[1], 10, 32)
+				n, _ := strconv.ParseUint(value, 10, 32)
 				fb.Key.Identifier = uint32(n)
 			}
 			idCount++
 		case "mark":
-			n, _ := strconv.ParseUint(kv[1], 0, 64)
-			if tag, ok := opts.RouteTags[uint32(n)]; ok {
-				fb.RouteTag = tag
+			if n, err := strconv.ParseUint(value, 0, 32); err == nil {
+				mark = uint32(n)
+				fb.RouteTag = opts.RouteTags[mark]
 			}
 		}
 	}
+
+	// Count by the raw mark before filtering detail rows or assigning
+	// a fallback route tag to unmarked inbound flows.
+	counts.record(fb.Key.OrigSrcIP, replySrc, mark)
 
 	// replyDst and replyDport are captured for completeness (they carry the
 	// pre-NAT / post-NAT peer endpoint depending on direction) but the

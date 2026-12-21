@@ -65,7 +65,7 @@ func (r *tickReader) next() (io.ReadCloser, error) {
 type fakeAdguardIngest struct{}
 
 func (fakeAdguardIngest) FetchQueryLogPage(_ context.Context, _ time.Time, _ int) (adguard.QueryLogResponse, error) {
-	body := `[{"time":"2026-04-14T08:00:00.000000000Z","client":"192.168.1.42","question":{"name":"dns.google","type":"A"},"answer":[{"value":"8.8.8.8","ttl":300}],"reason":"NotFiltered","upstream":"tls://1.1.1.1","elapsedMs":1.2}]`
+	body := `[{"time":"` + time.Now().Format(time.RFC3339Nano) + `","client":"192.168.1.42","question":{"name":"dns.google","type":"A"},"answer":[{"value":"8.8.8.8","ttl":300}],"reason":"NotFiltered","upstream":"tls://1.1.1.1","elapsedMs":1.2}]`
 	return adguard.QueryLogResponse{Data: []byte(body)}, nil
 }
 
@@ -91,7 +91,9 @@ func (fakeAdguardQuerylog) FetchQueryLogForClient(_ context.Context, _ string, _
 // server.clientLookup surface: Status comes from the tracker; we never
 // claim static-or-neighbor, so the handlers resolve strictly via the
 // lifecycle signal.
-type lifecycleOnlyLookup struct{ rt *collector.ClientDetailRuntime }
+type lifecycleOnlyLookup struct {
+	rt *collector.ClientDetailRuntime
+}
 
 func (a lifecycleOnlyLookup) Status(ip netip.Addr) collector.LeaseStatus {
 	return a.rt.Lifecycle.Status(ip)
@@ -129,7 +131,7 @@ func TestClientDetailEndToEnd(t *testing.T) {
 	leaseClient1 := netip.MustParseAddr("192.168.1.42")
 	leaseClient2 := netip.MustParseAddr("192.168.1.50")
 
-	t0 := time.Date(2026, 4, 14, 8, 0, 0, 0, time.UTC)
+	t0 := time.Now().Add(-20 * time.Second)
 
 	// Tick 1: both clients present.
 	rt.OnLeaseScan([]netip.Addr{leaseClient1, leaseClient2}, t0)

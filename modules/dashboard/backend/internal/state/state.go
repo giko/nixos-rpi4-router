@@ -6,6 +6,8 @@
 package state
 
 import (
+	"maps"
+	"strconv"
 	"sync"
 	"time"
 
@@ -41,8 +43,8 @@ type State struct {
 	adguard        model.AdguardStats
 	adguardUpdated time.Time
 
-	clientConns        map[string]conntrack.ClientConnInfo
-	clientConnsUpdated time.Time
+	connectionCounts        conntrack.Counts
+	connectionCountsUpdated time.Time
 
 	firewall        model.Firewall
 	firewallUpdated time.Time
@@ -184,10 +186,8 @@ func (s *State) SnapshotTunnels() ([]model.Tunnel, time.Time) {
 
 // --- Pools ---
 
-// SetPools replaces the cached pool list with a defensive copy. Retained
-// for tests and seed writes; production collectors should use
-// SetPoolsHot / SetPoolFlows so hot topology updates don't clobber fresh
-// cold-tier flow counts and vice versa.
+// SetPools replaces pool health and membership. Connection counts are
+// stored independently so either collector can finish first.
 func (s *State) SetPools(v []model.Pool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -195,67 +195,23 @@ func (s *State) SetPools(v []model.Pool) {
 	s.poolsUpdated = time.Now()
 }
 
-// SetPoolsHot writes only topology-derived pool fields (Name, Members'
-// Tunnel/Fwmark/Healthy, ClientIPs, FailsafeDropActive) and preserves the
-// cold-tier FlowCount already held in state. Incoming members without a
-// match in the previous state get FlowCount=0.
-func (s *State) SetPoolsHot(v []model.Pool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Index existing flow counts by pool name → tunnel name so we can
-	// preserve them across the in-place merge.
-	prevFlows := make(map[string]map[string]int, len(s.pools))
-	for _, p := range s.pools {
-		m := make(map[string]int, len(p.Members))
-		for _, mem := range p.Members {
-			m[mem.Tunnel] = mem.FlowCount
-		}
-		prevFlows[p.Name] = m
-	}
-
-	merged := copyPools(v)
-	for i := range merged {
-		if prev, ok := prevFlows[merged[i].Name]; ok {
-			for j := range merged[i].Members {
-				if fc, ok := prev[merged[i].Members[j].Tunnel]; ok {
-					merged[i].Members[j].FlowCount = fc
+// SnapshotPools joins the last successful conntrack dump to the current
+// membership. Only a health update can advance the pool freshness clock.
+func (s *State) SnapshotPools() ([]model.Pool, time.Time) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	pools := copyPools(s.pools)
+	if counts := s.connectionCounts.ByMark; counts != nil {
+		for _, pool := range pools {
+			for i := range pool.Members {
+				member := &pool.Members[i]
+				if mark, err := strconv.ParseUint(member.Fwmark, 0, 32); err == nil {
+					member.FlowCount = counts[uint32(mark)]
 				}
 			}
 		}
 	}
-	s.pools = merged
-	s.poolsUpdated = time.Now()
-}
-
-// SetPoolFlows updates only the per-member FlowCount values. counts is
-// keyed by pool name → tunnel name → flow count. Any pool or member not
-// present in counts keeps its previous FlowCount; any count referring to
-// an unknown pool/member is silently ignored (the hot-tier collector is
-// the source of truth for pool membership).
-func (s *State) SetPoolFlows(counts map[string]map[string]int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.pools {
-		per, ok := counts[s.pools[i].Name]
-		if !ok {
-			continue
-		}
-		for j := range s.pools[i].Members {
-			if fc, ok := per[s.pools[i].Members[j].Tunnel]; ok {
-				s.pools[i].Members[j].FlowCount = fc
-			}
-		}
-	}
-	s.poolsUpdated = time.Now()
-}
-
-// SnapshotPools returns a defensive copy of the cached pools and the update
-// time.
-func (s *State) SnapshotPools() ([]model.Pool, time.Time) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return copyPools(s.pools), s.poolsUpdated
+	return pools, s.poolsUpdated
 }
 
 // --- Clients ---
@@ -308,43 +264,34 @@ func (s *State) SnapshotAdguard() (model.AdguardStats, time.Time) {
 	return copyAdguard(s.adguard), s.adguardUpdated
 }
 
-// --- Client Fwmarks ---
+// --- Conntrack ---
 
-// SetClientConns replaces the cached per-client connection info.
-func (s *State) SetClientConns(m map[string]conntrack.ClientConnInfo) {
+// SetConnectionCounts publishes both summaries from the same successful
+// dump under one lock, including zero counts for marks that disappeared.
+func (s *State) SetConnectionCounts(counts conntrack.Counts) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.clientConns = make(map[string]conntrack.ClientConnInfo, len(m))
-	for k, v := range m {
-		// Deep-copy the TunnelConns map.
-		cp := conntrack.ClientConnInfo{TotalConns: v.TotalConns}
-		if v.TunnelConns != nil {
-			cp.TunnelConns = make(map[string]int, len(v.TunnelConns))
-			for mk, mv := range v.TunnelConns {
-				cp.TunnelConns[mk] = mv
-			}
-		}
-		s.clientConns[k] = cp
+	s.connectionCounts = conntrack.Counts{
+		Clients: copyClientConns(counts.Clients),
+		ByMark:  maps.Clone(counts.ByMark),
 	}
-	s.clientConnsUpdated = time.Now().UTC()
+	s.connectionCountsUpdated = time.Now().UTC()
 }
 
 // SnapshotClientConns returns a defensive copy.
 func (s *State) SnapshotClientConns() (map[string]conntrack.ClientConnInfo, time.Time) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make(map[string]conntrack.ClientConnInfo, len(s.clientConns))
-	for k, v := range s.clientConns {
-		cp := conntrack.ClientConnInfo{TotalConns: v.TotalConns}
-		if v.TunnelConns != nil {
-			cp.TunnelConns = make(map[string]int, len(v.TunnelConns))
-			for mk, mv := range v.TunnelConns {
-				cp.TunnelConns[mk] = mv
-			}
-		}
-		out[k] = cp
+	return copyClientConns(s.connectionCounts.Clients), s.connectionCountsUpdated
+}
+
+func copyClientConns(src map[string]conntrack.ClientConnInfo) map[string]conntrack.ClientConnInfo {
+	out := make(map[string]conntrack.ClientConnInfo, len(src))
+	for ip, info := range src {
+		info.TunnelConns = maps.Clone(info.TunnelConns)
+		out[ip] = info
 	}
-	return out, s.clientConnsUpdated
+	return out
 }
 
 // --- Staleness ---

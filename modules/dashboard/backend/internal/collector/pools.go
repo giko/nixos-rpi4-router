@@ -5,7 +5,6 @@ import (
 	"log/slog"
 
 	"github.com/giko/nixos-rpi4-router/modules/dashboard/backend/internal/model"
-	"github.com/giko/nixos-rpi4-router/modules/dashboard/backend/internal/sources/conntrack"
 	"github.com/giko/nixos-rpi4-router/modules/dashboard/backend/internal/sources/poolhealth"
 	"github.com/giko/nixos-rpi4-router/modules/dashboard/backend/internal/state"
 	"github.com/giko/nixos-rpi4-router/modules/dashboard/backend/internal/topology"
@@ -19,9 +18,6 @@ type PoolsOpts struct {
 }
 
 // Pools derives pool state from the topology and pool-health file.
-// FlowCount is preserved across updates because the hot pass writes via
-// SetPoolsHot, which merges new topology/health data with existing
-// cold-tier flow counts under the state mutex.
 type Pools struct {
 	opts PoolsOpts
 }
@@ -69,8 +65,7 @@ func (c *Pools) Run(_ context.Context) error {
 				allUnhealthy = false
 			}
 
-			// FlowCount deliberately left zero here — SetPoolsHot merges
-			// the previous cold-tier counts under the state mutex.
+			// SnapshotPools fills FlowCount from the latest conntrack dump.
 			members = append(members, model.PoolMember{
 				Tunnel:  name,
 				Fwmark:  fwmarks[name],
@@ -92,74 +87,6 @@ func (c *Pools) Run(_ context.Context) error {
 		})
 	}
 
-	c.opts.State.SetPoolsHot(pools)
-	return nil
-}
-
-// --- PoolFlows (cold tier) ---
-
-// PoolFlowsOpts configures the PoolFlows collector.
-type PoolFlowsOpts struct {
-	Topology *topology.Topology
-	Run      conntrack.Runner // nil -> DefaultRunner
-	State    *state.State
-}
-
-// PoolFlows is a cold-tier collector that counts per-tunnel active flows
-// via conntrack and merges the counts into the existing pool state.
-type PoolFlows struct {
-	opts PoolFlowsOpts
-}
-
-// NewPoolFlows creates a PoolFlows collector.
-func NewPoolFlows(opts PoolFlowsOpts) *PoolFlows {
-	if opts.Run == nil {
-		opts.Run = conntrack.DefaultRunner
-	}
-	return &PoolFlows{opts: opts}
-}
-
-func (*PoolFlows) Name() string { return "pool-flows" }
-func (*PoolFlows) Tier() Tier   { return Cold }
-
-// Run performs a single collection pass.
-func (c *PoolFlows) Run(ctx context.Context) error {
-	// Collect distinct fwmarks from the topology and count flows per tunnel.
-	counts := make(map[string]int)
-	seen := make(map[string]bool)
-
-	for _, tt := range c.opts.Topology.Tunnels {
-		if tt.Fwmark == "" || seen[tt.Fwmark] {
-			continue
-		}
-		seen[tt.Fwmark] = true
-
-		n, err := conntrack.CountByFwmark(ctx, c.opts.Run, tt.Fwmark)
-		if err != nil {
-			slog.Warn("pool-flows: count failed", "tunnel", tt.Name, "fwmark", tt.Fwmark, "err", err)
-			continue
-		}
-		counts[tt.Name] = n
-	}
-
-	// Build per-pool flow maps keyed by tunnel name. A hot-tier snapshot
-	// is only needed to discover which pools reference which tunnels; the
-	// actual write happens under the state mutex via SetPoolFlows so a
-	// concurrent hot-tier write can't race with our update.
-	pools, _ := c.opts.State.SnapshotPools()
-	perPool := make(map[string]map[string]int, len(pools))
-	for _, p := range pools {
-		m := make(map[string]int, len(p.Members))
-		for _, mem := range p.Members {
-			if n, ok := counts[mem.Tunnel]; ok {
-				m[mem.Tunnel] = n
-			}
-		}
-		if len(m) > 0 {
-			perPool[p.Name] = m
-		}
-	}
-
-	c.opts.State.SetPoolFlows(perPool)
+	c.opts.State.SetPools(pools)
 	return nil
 }

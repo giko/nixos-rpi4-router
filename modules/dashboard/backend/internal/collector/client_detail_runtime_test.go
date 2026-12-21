@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/giko/nixos-rpi4-router/modules/dashboard/backend/internal/model"
 	"github.com/giko/nixos-rpi4-router/modules/dashboard/backend/internal/sources/adguard"
+	"github.com/giko/nixos-rpi4-router/modules/dashboard/backend/internal/state"
 )
 
 type stubAdguard struct {
@@ -54,14 +56,28 @@ func TestClientDetailRuntimeReapClearsState(t *testing.T) {
 }
 
 func TestClientDetailRuntimeIngestTickFansToCollectors(t *testing.T) {
-	row := `{"time":"2026-04-14T08:00:00.000000000Z","client":"192.168.1.42","question":{"name":"example.com","type":"A"},"answer":[{"value":"93.184.216.34","ttl":300}],"reason":"NotFiltered"}`
+	now := time.Now()
+	row := `{"time":"` + now.Format(time.RFC3339Nano) + `","client":"192.168.1.42","question":{"name":"example.com","type":"A"},"answer":[{"value":"93.184.216.34","ttl":300}],"reason":"NotFiltered"}`
 	rt := NewClientDetailRuntime(ClientDetailOpts{
 		AdguardIngest: stubAdguard{rows: []string{row}},
+		ConntrackReader: func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("")), nil
+		},
 	})
-	rt.OnLeaseScan([]netip.Addr{netip.MustParseAddr("192.168.1.42")}, time.Now())
+	ip := netip.MustParseAddr("192.168.1.42")
+	rt.OnLeaseScan([]netip.Addr{ip}, now)
 
-	if err := rt.IngestTick(context.Background(), time.Now()); err != nil {
+	if err := rt.IngestTick(context.Background(), now); err != nil {
 		t.Fatal(err)
+	}
+	if err := rt.Tick(now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.IngestTick(context.Background(), now.Add(10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if samples, _ := rt.DnsRate.Snapshot(ip); len(samples) != 2 || samples[1].QueriesPerWindow != 1 {
+		t.Errorf("DNS windows should advance only on ingestion: %+v", samples)
 	}
 	if d, ok := rt.Domains.Lookup(
 		netip.MustParseAddr("192.168.1.42"),
@@ -104,5 +120,61 @@ func TestClientDetailRuntimeTickPopulatesSnapshot(t *testing.T) {
 	}
 	if flows[0].ClientIP != ip {
 		t.Errorf("ClientIP = %v", flows[0].ClientIP)
+	}
+}
+
+func TestConntrackFailurePreservesLastSnapshotAndEmptyDumpClearsIt(t *testing.T) {
+	const row = "ipv4 2 udp 17 30 src=192.168.1.42 dst=203.0.113.9 mark=131072\n"
+	st := state.New()
+	st.SetPools([]model.Pool{{Members: []model.PoolMember{{Fwmark: "0x20000"}}}})
+	dump := row
+	var openErr error
+	rt := NewClientDetailRuntime(ClientDetailOpts{
+		ConntrackReader: func() (io.ReadCloser, error) {
+			if openErr != nil {
+				return nil, openErr
+			}
+			return io.NopCloser(strings.NewReader(dump)), nil
+		},
+		OnCounts: st.SetConnectionCounts,
+	})
+	now := time.Now()
+	if err := rt.Tick(now); err != nil {
+		t.Fatal(err)
+	}
+	_, first := st.SnapshotClientConns()
+	if first.IsZero() {
+		t.Fatal("successful dump missing timestamp")
+	}
+	checkPrevious := func() {
+		t.Helper()
+		clients, updated := st.SnapshotClientConns()
+		pools, _ := st.SnapshotPools()
+		if !updated.Equal(first) || clients["192.168.1.42"].TotalConns != 1 ||
+			pools[0].Members[0].FlowCount != 1 || len(rt.Snapshot()) != 1 {
+			t.Fatal("failed dump replaced or refreshed the previous snapshot")
+		}
+	}
+
+	openErr = context.DeadlineExceeded
+	if err := rt.Tick(now.Add(10 * time.Second)); err == nil {
+		t.Fatal("expected command error")
+	}
+	checkPrevious()
+	openErr = nil
+	dump = row + "ipv4 2 udp 17 30 src=192.168.1.42 dst=bad-address mark=131072\n"
+	if err := rt.Tick(now.Add(20 * time.Second)); err == nil || strings.Contains(err.Error(), "src=") || strings.Contains(err.Error(), "bad-address") {
+		t.Fatalf("expected parse error without connection data, got %v", err)
+	}
+	checkPrevious()
+
+	dump = ""
+	if err := rt.Tick(now.Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	clients, _ := st.SnapshotClientConns()
+	pools, _ := st.SnapshotPools()
+	if len(clients) != 0 || pools[0].Members[0].FlowCount != 0 || len(rt.Snapshot()) != 0 {
+		t.Fatal("successful empty dump did not clear the previous snapshot")
 	}
 }
