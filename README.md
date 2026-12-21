@@ -57,6 +57,19 @@ Then write a minimal `configuration.nix`:
 }
 ```
 
+## Upload fairness
+
+Set `router.qos.natAwareUpload = true;` to share WAN upload capacity among
+LAN clients by their original IPv4 address, then among each client's flows.
+CAKE uses `dual-srchost nat` on WAN egress. If software flow offload is
+enabled, only packets arriving on the WAN use the fast path. Uploads follow
+normal connection tracking so CAKE can recover each client's pre-NAT address.
+This can increase CPU use during uploads. Download shaping and configured
+bandwidth limits stay the same.
+
+The option defaults to `false`, keeping `triple-isolate nonat` and both
+interfaces eligible for software flow offload.
+
 ## Deploy
 
 ```bash

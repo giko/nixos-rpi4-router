@@ -4,13 +4,16 @@ let
   pcfg = cfg.performance;
   lanIf = cfg.lan.interface;
   wanIf = cfg.wan.interface;
+  # Offloaded uploads reach CAKE after SNAT without attached conntrack
+  # state. Keep LAN ingress on the normal path for per-source fairness.
+  flowtableDevices = if cfg.qos.natAwareUpload or false then [ wanIf ] else [ lanIf wanIf ];
 in
 {
   options.router.performance = {
     flowOffload = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Enable software flow offloading. Service uses partOf=nftables.service.";
+      description = "Enable software flow offload on WAN ingress and, unless router.qos.natAwareUpload is enabled, LAN ingress.";
     };
     rps = lib.mkOption {
       type = lib.types.bool;
@@ -50,7 +53,7 @@ in
           nft delete rule inet filter forward handle "$handle" 2>/dev/null || true
         done
         nft delete flowtable inet filter f 2>/dev/null || true
-        nft add flowtable inet filter f { hook ingress priority 0\; devices = { ${lanIf}, ${wanIf} }\; counter\; }
+        nft add flowtable inet filter f '{ hook ingress priority 0; devices = { ${lib.concatStringsSep ", " flowtableDevices} }; counter; }'
 
         # The fastpath rule must sit BEFORE "ct state established,related accept"
         # (established packets stop evaluating there, so anything after it is dead
@@ -67,7 +70,7 @@ in
           echo "no 'ct state established,related accept' rule in inet filter forward; refusing to place fastpath rule" >&2
           exit 1
         fi
-        nft insert rule inet filter forward position "$ea" ip protocol { tcp, udp } ct state established flow add @f comment \"flow-offload-oneshot-owned\"
+        nft insert rule inet filter forward position "$ea" 'ip protocol { tcp, udp } ct state established flow add @f comment "flow-offload-oneshot-owned"'
       '';
     };
 
@@ -78,15 +81,22 @@ in
     # This watchdog re-asserts the fastpath within 2 minutes of any wipe.
     systemd.services.flow-offload-ensure = lib.mkIf pcfg.flowOffload {
       description = "Re-assert nftables flowtable if a ruleset reload wiped it";
-      path = [ pkgs.nftables pkgs.gawk ];
+      path = [ pkgs.nftables pkgs.gawk pkgs.jq ];
       serviceConfig.Type = "oneshot";
       script = ''
+        flowtable_matches() {
+          # nft reports one device as a string and multiple devices as an array.
+          nft -j list flowtable inet filter f 2>/dev/null |
+            jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON flowtableDevices)} '
+              ([.nftables[].flowtable.dev // empty] | flatten | sort) == ($expected | sort)
+            ' >/dev/null
+        }
         state=$(nft -a list chain inet filter forward 2>/dev/null | awk '
           /flow-offload-oneshot-owned/ { fo = NR }
           /ct state established,related accept/ { ea = NR }
           END { print ((fo && ea && fo < ea) ? "ok" : "broken") }')
-        if [ "$state" != ok ] || ! nft list flowtable inet filter f >/dev/null 2>&1; then
-          echo "flowtable or fastpath rule missing/misplaced; restarting flow-offload"
+        if [ "$state" != ok ] || ! flowtable_matches; then
+          echo "flowtable devices or fastpath rule missing or incorrect, restarting flow-offload"
           ${config.systemd.package}/bin/systemctl restart flow-offload.service
         fi
       '';

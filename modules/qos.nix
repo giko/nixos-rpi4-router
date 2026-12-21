@@ -4,6 +4,8 @@ let
   lanIf = cfg.lan.interface;
   wanIf = cfg.wan.interface;
   ifbDev = "ifb4${wanIf}";
+  # Specify both modes so replacing an existing qdisc also resets the option.
+  uploadIsolation = if cfg.qos.natAwareUpload then "dual-srchost nat" else "triple-isolate nonat";
 in
 {
   options.router.qos = {
@@ -11,6 +13,16 @@ in
       type = lib.types.int;
       default = 100;
       description = "WAN upload bandwidth for CAKE (Mbit).";
+    };
+    natAwareUpload = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Share WAN upload capacity by pre-NAT IPv4 source address, then by
+        flow. This requires NAT on this router. When software flow offload
+        is enabled, only WAN ingress is offloaded so CAKE can see the
+        original LAN source via conntrack.
+      '';
     };
     downloadMbit = lib.mkOption {
       type = lib.types.int;
@@ -44,7 +56,7 @@ in
         fi
 
         # Egress (upload) shaping on WAN
-        $TC qdisc replace dev ${wanIf} root cake \
+        $TC qdisc replace dev ${wanIf} root cake ${uploadIsolation} \
           bandwidth ${toString cfg.qos.uploadMbit}mbit overhead 44 mpu 84 noatm
 
         # Ingress (download) shaping via IFB device
