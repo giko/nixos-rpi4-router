@@ -27,6 +27,18 @@ in
     users.users.root.openssh.authorizedKeys.keys = lib.mkIf (scfg.authorizedKeys != []) scfg.authorizedKeys;
 
     services.chrony.enable = true;
+    # The Pi can boot without a valid clock. AdGuard's DNS-over-TLS then
+    # fails certificate checks, so Chrony must be able to start without DNS.
+    # Keep the normal time servers and respect explicit server lists and NTS.
+    services.chrony.servers = lib.mkIf (!config.services.chrony.enableNTS) (
+      lib.mkDefault (lib.unique ([
+        "162.159.200.1" # time.cloudflare.com
+        "162.159.200.123"
+      ] ++ config.networking.timeServers))
+    );
+    # Avoid synchronous hostname lookups at startup. makestep also works
+    # when the first usable time sample arrives after WAN DHCP completes.
+    services.chrony.initstepslew.enabled = lib.mkDefault false;
     services.chrony.extraConfig = ''
       makestep 1 -1
     '';
