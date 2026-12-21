@@ -1,7 +1,7 @@
 {
   description = "NixOS router modules for Raspberry Pi 4 (2-port, WireGuard, AdGuard, QoS)";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs = { self, nixpkgs, ... }: {
     nixosModules = {
