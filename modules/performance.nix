@@ -4,6 +4,7 @@ let
   pcfg = cfg.performance;
   lanIf = cfg.lan.interface;
   wanIf = cfg.wan.interface;
+  napiMode = enabled: if enabled then "1" else "0";
   # Offloaded uploads reach CAKE after SNAT without attached conntrack
   # state. Keep LAN ingress on the normal path for per-source fairness.
   flowtableDevices = if cfg.qos.natAwareUpload or false then [ wanIf ] else [ lanIf wanIf ];
@@ -23,7 +24,17 @@ in
     threadedNapi = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Run NAPI polling in kernel threads. GICv2 on the RPi4 cannot move NIC hardirqs off CPU0, so without this all driver RX + GRO work is stuck there too.";
+      description = "Run NAPI polling in kernel threads on the WAN and, by default, on the LAN when packet steering is enabled.";
+    };
+    lanThreadedNapi = lib.mkOption {
+      type = lib.types.bool;
+      default = pcfg.threadedNapi;
+      defaultText = lib.literalExpression "config.router.performance.threadedNapi";
+      description = ''
+        Override threaded NAPI on the LAN when packet steering is enabled.
+        Set to false to poll in softirq context if the LAN receive ring
+        misses packets during bursts. This puts more work on the IRQ CPU.
+      '';
     };
     zram = {
       enable = lib.mkOption { type = lib.types.bool; default = true; };
@@ -121,22 +132,24 @@ in
       };
 
       script = ''
-        for iface in ${lanIf} ${wanIf}; do
-          ${lib.optionalString pcfg.threadedNapi ''
-          # NAPI polling (driver RX + GRO) as schedulable kthreads instead of
-          # softirqs pinned to CPU0 (GICv2 cannot rebalance the hardirqs away).
-          echo 1 > /sys/class/net/$iface/threaded 2>/dev/null || true
-          ''}
-          for rxq in /sys/class/net/$iface/queues/rx-*/rps_cpus; do
+        configure_interface() {
+          local dev="/sys/class/net/$1" threaded=$2 rxq
+          # Write both modes so a live switch can undo an earlier setting.
+          if [ -e "$dev/threaded" ]; then
+            echo "$threaded" > "$dev/threaded" || echo "Could not set threaded NAPI on $1" >&2
+          fi
+          for rxq in "$dev"/queues/rx-*/rps_cpus; do
             # Mask e = CPUs 1-3. CPU0 already does all NIC hardirq work; with
             # mask f a flow can hash onto CPU0 and contend with it (measured
             # 86% of NET_RX on CPU0 under parallel load with mask f).
             [ -f "$rxq" ] && echo e > "$rxq" 2>/dev/null || true
           done
-          for rxq in /sys/class/net/$iface/queues/rx-*/rps_flow_cnt; do
+          for rxq in "$dev"/queues/rx-*/rps_flow_cnt; do
             [ -f "$rxq" ] && echo 4096 > "$rxq" 2>/dev/null || true
           done
-        done
+        }
+        configure_interface ${lib.escapeShellArg lanIf} ${napiMode pcfg.lanThreadedNapi}
+        configure_interface ${lib.escapeShellArg wanIf} ${napiMode pcfg.threadedNapi}
       '';
     };
 

@@ -70,6 +70,18 @@ bandwidth limits stay the same.
 The option defaults to `false`, keeping `triple-isolate nonat` and both
 interfaces eligible for software flow offload.
 
+## LAN receive misses
+
+With packet steering enabled, `router.performance.lanThreadedNapi` follows
+`router.performance.threadedNapi` by default. If the LAN interface records
+receive misses during bursts, try `router.performance.lanThreadedNapi = false;`.
+This runs LAN polling in softirq context and leaves WAN polling and RPS
+unchanged. It can increase the load on the CPU handling LAN interrupts.
+
+Compare the change in `/sys/class/net/eth0/statistics/rx_missed_errors`
+over similar transfers before and after switching. Substitute your LAN
+interface name for `eth0`. Check throughput and per-core CPU use too.
+
 ## Deploy
 
 ```bash
