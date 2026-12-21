@@ -144,10 +144,10 @@ in
         prerouting chain saves meta mark to ct mark on the first packet
         and restores it on follow-ups).
 
-        An active watchdog (wg-pool-health.service) probes each tunnel
-        every 5 s with HTTPS through the interface, atomically removes
-        unhealthy tunnels from each pool, and drops traffic (fail-closed)
-        when all tunnels in a pool are down. State is exposed at
+        The wg-pool-health watchdog runs concurrent HTTPS probes bound
+        to each tunnel and waits 5 s between rounds. After two consecutive
+        failures it atomically removes the tunnel from all pools. Traffic
+        for an empty pool is dropped (fail-closed). State is exposed at
         /run/wg-pool-health/state.json.
 
         Sources listed here MUST NOT overlap with router.pbr.sourceRules —
@@ -302,8 +302,28 @@ in
           FAILS[$t]=0
         done
 
-        probe() {
-          curl --interface "$1" --max-time "$PROBE_TIMEOUT" -sS -o /dev/null "$PROBE_URL"
+        # Use one curl process per round. Each transfer has its own bound
+        # interface, timeout and result label. Completion order can vary.
+        PROBE_ARGS=()
+        for t in "''${TUNNEL_ORDER[@]}"; do
+          if [ "''${#PROBE_ARGS[@]}" -gt 0 ]; then
+            PROBE_ARGS+=(--next)
+          fi
+          PROBE_ARGS+=(--interface "if!$t" --max-time "$PROBE_TIMEOUT"
+            --silent --output /dev/null --write-out "$t %{exitcode}\n" "$PROBE_URL")
+        done
+
+        declare -A PROBE_OK
+        probe_all() {
+          local tunnel status
+          PROBE_OK=()
+          # The process exit code cannot represent mixed results. Record
+          # individual successes only, treating missing results as failures.
+          while read -r tunnel status; do
+            if [ "$status" = 0 ]; then
+              PROBE_OK[$tunnel]=1
+            fi
+          done < <(curl --disable --parallel --parallel-immediate --parallel-max 4 "''${PROBE_ARGS[@]}")
         }
 
         build_pool_nft() {
@@ -365,8 +385,9 @@ in
 
         while :; do
           changed=0
+          probe_all
           for t in "''${TUNNEL_ORDER[@]}"; do
-            if probe "$t" 2>/dev/null; then
+            if [ "''${PROBE_OK[$t]:-0}" = 1 ]; then
               FAILS[$t]=0
               if [ "''${HEALTHY[$t]}" = "0" ]; then
                 HEALTHY[$t]=1
